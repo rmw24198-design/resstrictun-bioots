@@ -44,11 +44,53 @@ def original_html(msg) -> str:
         return _html.escape(str(cap))
 
 
+def _custom_only(template, filename="", size=""):
+    """The custom caption alone (placeholders resolved, original = empty)."""
+    def _rep(m):
+        key = m.group(1).lower()
+        if key == "filename":
+            return _html.escape(filename or "")
+        if key == "size":
+            return size or ""
+        return ""
+    return _PLACEHOLDER.sub(_rep, template).strip()
+
+
+def _strip_custom_from(original, custom):
+    """Removes our own custom caption from the start / end of the ORIGINAL caption (whole lines only).
+    A post that already carries the custom caption (re-uploaded earlier, or the caption got stacked) would
+    otherwise show it again: 'MS Bro / MS Bro / MS Bro'."""
+    o = (original or "").strip()
+    if not o or not custom:
+        return o
+    n = len(custom)
+    while o:
+        if o.endswith(custom) and (len(o) == n or o[-n - 1] == "\n"):
+            o = o[:-n].rstrip()
+        elif o.startswith(custom) and (len(o) == n or o[n] == "\n"):
+            o = o[n:].lstrip()
+        else:
+            break
+    return o
+
+
+def _collapse_repeats(text, custom):
+    """'X X X' (the same custom block repeated one after another) -> 'X'."""
+    if not text or not custom:
+        return text
+    esc = re.escape(custom)
+    rx = re.compile(r"(?<![^\n])" + esc + r"(?:\s*" + esc + r")+(?![^\n])")
+    return rx.sub(lambda m: custom, text)
+
+
 def build_caption(template, original="", filename="", size=""):
-    """Returns the final caption as HTML, or None when there is nothing to write."""
+    """Returns the final caption as HTML, or None when there is nothing to write.
+    The result is always built from the ORIGINAL post caption + ONE copy of the custom caption (never stacked)."""
     original = original or ""
     if not template:
         return original or None
+    custom = _custom_only(template, filename, size)
+    original = _strip_custom_from(original, custom)
     state = {"has_original": False, "skip_original": False}
 
     def _rep(m):
@@ -66,6 +108,7 @@ def build_caption(template, original="", filename="", size=""):
     out = _PLACEHOLDER.sub(_rep, template).strip()
     if original and not state["has_original"] and not state["skip_original"]:
         out = f"{original}\n\n{out}" if out else original
+    out = _collapse_repeats(out, custom)
     return out or None
 
 

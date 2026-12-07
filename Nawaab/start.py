@@ -313,8 +313,8 @@ async def copy_public_message(client, message, chat, msgid, dest=None):
     try:
         return await client.copy_message(**kwargs)
     except Exception as e:
-        if type(e).__name__ in ("FloodWait", "SlowmodeWait"):
-            await asyncio.sleep(min(int(getattr(e, "value", 1)), 60) + 1)
+        if type(e).__name__ in ("FloodWait", "SlowmodeWait") and int(getattr(e, "value", 1) or 1) <= 60:
+            await asyncio.sleep(int(getattr(e, "value", 1) or 1) + 1)
             return await client.copy_message(**kwargs)
         raise
 _ME_CACHE = {}
@@ -432,7 +432,7 @@ async def _auto_wait(smsg, message, seconds):
             return
         if batch_temp.IS_BATCH.get(uid):
             raise Exception("Cancelled")
-        if time.time() - last_edit >= 60:
+        if smsg is not None and time.time() - last_edit >= 60:
             last_edit = time.time()
             try:
                 await smsg.edit(
@@ -443,6 +443,57 @@ async def _auto_wait(smsg, message, seconds):
             except Exception:
                 pass
         await asyncio.sleep(min(10, left))
+_TRANSIENT_NAMES = {
+    "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionAbortedError", "ConnectionRefusedError",
+    "BrokenPipeError", "OSError", "IncompleteReadError", "ServerError", "InternalServerError", "RpcCallFail",
+    "BadMsgNotification", "Timeout", "TimedOut", "NetworkMigrate", "PhoneMigrate", "FileMigrate",
+}
+def _is_transient(e):
+    """Network / session hiccups that are worth a retry. Example: "'NoneType' object has no attribute 'write'"
+    = Pyrogram's connection (media session) was closed / restarted while a file chunk was being sent."""
+    if "Cancelled" in str(e):
+        return False
+    if isinstance(e, (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError)):
+        return True
+    if type(e).__name__ in _TRANSIENT_NAMES:
+        return True
+    if isinstance(e, AttributeError) and "NoneType" in str(e):
+        return True
+    return False
+async def _reset_media_sessions(cli):
+    """Drops dead / half-closed media sessions; Pyrogram creates fresh ones on the next transfer."""
+    try:
+        ms = getattr(cli, "media_sessions", None)
+        if ms:
+            for sess in list(ms.values()):
+                try:
+                    await sess.stop()
+                except Exception:
+                    pass
+            ms.clear()
+    except Exception:
+        pass
+async def _retry_net(factory, cli=None, tries=4, smsg=None, message=None):
+    """await factory() with: FloodWait waited out automatically + transient network errors retried."""
+    for attempt in range(1, tries + 1):
+        try:
+            return await factory()
+        except Exception as e:
+            if "Cancelled" in str(e):
+                raise
+            if _is_flood(e) and attempt < tries and _flood_seconds(e) <= FLOOD_AUTO_WAIT_MAX:
+                if message is not None:
+                    await _auto_wait(smsg, message, _flood_seconds(e))
+                else:
+                    await asyncio.sleep(_flood_seconds(e) + 2)
+                continue
+            if _is_transient(e) and attempt < tries:
+                logger.info(f"Transient error, retry {attempt}/{tries - 1}: {type(e).__name__}: {e}")
+                if cli is not None:
+                    await _reset_media_sessions(cli)
+                await asyncio.sleep(2 * attempt)
+                continue
+            raise
 async def find_user_side_message(acc, bot_username, bot_msg, attr):
     """A private chat has different message ids for the two sides, so the id the bot got is NOT the id
     the user's account sees. Find the same file in the account's own chat with the bot."""
@@ -480,15 +531,8 @@ async def upload_then_forward(client, acc, message, dest_id, do_send, msg_type, 
     try:
         await asyncio.sleep(2)
         if not as_user:
-            for _try in (1, 2):
-                try:
-                    await client.copy_message(dest_id, message.chat.id, bot_msg.id)
-                    break
-                except Exception as e:
-                    if _is_flood(e) and _try == 1 and _flood_seconds(e) <= 120:
-                        await asyncio.sleep(_flood_seconds(e) + 1)
-                        continue
-                    raise
+            await _retry_net(lambda: client.copy_message(dest_id, message.chat.id, bot_msg.id),
+                             cli=None, tries=5, smsg=None, message=message)
         else:
             username = getattr(getattr(client, "me", None), "username", None)
             if not username:
@@ -498,15 +542,8 @@ async def upload_then_forward(client, acc, message, dest_id, do_send, msg_type, 
             user_msg_id = await find_user_side_message(acc, username, bot_msg, attr)
             if not user_msg_id:
                 raise RuntimeError("Could not find the uploaded file in your account's chat with the bot (As User forward).")
-            for _try in (1, 2):
-                try:
-                    await acc.copy_message(dest_id, username, user_msg_id)
-                    break
-                except Exception as e:
-                    if _is_flood(e) and _try == 1 and _flood_seconds(e) <= 120:
-                        await asyncio.sleep(_flood_seconds(e) + 1)
-                        continue
-                    raise
+            await _retry_net(lambda: acc.copy_message(dest_id, username, user_msg_id),
+                             cli=acc, tries=5, smsg=None, message=message)
     finally:
         # delete the bot's copy 2 seconds after the forward (also when the forward failed)
         t = asyncio.create_task(_delete_later(client, message.chat.id, bot_msg.id, 2))
@@ -952,23 +989,48 @@ async def process_links(client: Client, message: Message, kind, target, fromID, 
         if is_public_link and not as_user_mode:
             # Public channel OR public group (users' messages + anonymous/"as group" messages)
             sent = None
-            try:
-                sent = await copy_public_message(client, message, target, msgid, dest_chat)
-            except Exception as e:
-                if _is_flood(e) and _flood_seconds(e) > 90:
-                    stop_reason = explain_error(e)
-                    notified = True
-                    if not dest_chat:
-                        await message.reply_text(f"<b>⏳ Telegram Flood Wait</b>\n<i>Please try again in {fmt_wait(_flood_seconds(e))}.</i>", parse_mode=enums.ParseMode.HTML)
+            _stop = None            # None | "cancel" | "break" | "continue"
+            for _cp in range(4):
+                try:
+                    sent = await copy_public_message(client, message, target, msgid, dest_chat)
                     break
-                kind_ = dest_error_kind(e) if dest_chat else None
-                if kind_ == "fatal":
-                    stop_reason = explain_error(e)
-                    break
-                if kind_ == "content":
-                    failed += 1
-                    errors.append(f"#{msgid}: {explain_error(e)}")
-                    continue
+                except Exception as e:
+                    if "Cancelled" in str(e):
+                        _stop = "cancel"
+                        break
+                    if _is_flood(e) and _cp < 3 and _flood_seconds(e) <= FLOOD_AUTO_WAIT_MAX:
+                        # wait the flood out and retry THIS message (before: the task stopped / the post was lost)
+                        try:
+                            await _auto_wait(status, message, _flood_seconds(e))
+                        except Exception:
+                            _stop = "cancel"
+                            break
+                        continue
+                    if _is_flood(e):
+                        stop_reason = explain_error(e)
+                        notified = True
+                        if not dest_chat:
+                            await message.reply_text(f"<b>⏳ Telegram Flood Wait</b>\n<i>Please try again in {fmt_wait(_flood_seconds(e))}.</i>", parse_mode=enums.ParseMode.HTML)
+                        _stop = "break"
+                        break
+                    if _is_transient(e) and _cp < 3:
+                        await asyncio.sleep(2 * (_cp + 1))
+                        continue
+                    kind_ = dest_error_kind(e) if dest_chat else None
+                    if kind_ == "fatal":
+                        stop_reason = explain_error(e)
+                        _stop = "break"
+                        break
+                    if kind_ == "content":
+                        failed += 1
+                        errors.append(f"#{msgid}: {explain_error(e)}")
+                        _stop = "continue"
+                        break
+                    break   # anything else: fall through to the download & upload flow below
+            if _stop in ("cancel", "break"):
+                break
+            if _stop == "continue":
+                continue
             if sent:
                 bot_can_read = True
                 delivered += 1
@@ -976,6 +1038,12 @@ async def process_links(client: Client, message: Message, kind, target, fromID, 
                 await asyncio.sleep(1)
                 continue
             state = await probe_message(client, target, msgid)
+            if state in ("empty", "error"):
+                # an empty / failed answer can be a short Telegram hiccup (this used to make videos "skipped"): ask once more
+                await asyncio.sleep(2)
+                _again = await probe_message(client, target, msgid)
+                if _again in ("ok", "service"):
+                    state = _again
             if state == "service":
                 skipped += 1
                 continue                     # real service message: nothing to forward
@@ -1125,7 +1193,30 @@ class _BotAsAccount:
         return await self._c.get_chat(*a, **k)
     async def download_media(self, *a, **k):
         return await self._c.download_media(*a, **k)
+_STATUS_TASKS = {}      # (user message id, post id) -> its downstatus/upstatus tasks
+def _track(key, task):
+    _STATUS_TASKS.setdefault(key, []).append(task)
+    return task
 async def handle_restricted_content(client: Client, acc, message: Message, chat_target, msgid, dest=None, report=None, as_user=False, copy_first=False):
+    """Wrapper: runs one post and ALWAYS stops its progress tasks / deletes its status files afterwards.
+    Before, every post left two never-ending tasks behind (they all shared the same file name), so after N posts
+    N old tasks kept editing deleted messages -> Telegram FloodWait, and files were mixed up between posts."""
+    try:
+        return await _handle_restricted_content_impl(client, acc, message, chat_target, msgid, dest, report, as_user, copy_first)
+    finally:
+        for t in _STATUS_TASKS.pop((message.id, msgid), []):
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        for typ in (f"down{msgid}", f"up{msgid}"):
+            try:
+                os.remove(f'{message.id}{typ}status.txt')
+            except Exception:
+                pass
+            for cache in (getattr(progress, "cache", {}), getattr(progress, "start_time", {})):
+                cache.pop(f"{message.id}{typ}", None)
+async def _handle_restricted_content_impl(client: Client, acc, message: Message, chat_target, msgid, dest=None, report=None, as_user=False, copy_first=False):
     """Download with the BOT (logged-in account only as fallback for chats the bot cannot read) and upload with the BOT.
     dest   -> target chat id from /setchat (content goes there; progress stays in the user's chat)
     as_user -> the UPLOAD is made by the logged-in account (acc) instead of the bot (downloads/progress are the same)
@@ -1134,6 +1225,10 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
     Returns: True delivered | False fatal (stop the range) | "notified" failed + user was told |
              "failed" failed (recorded in report) | None nothing to send (deleted / service) |
              "need_login" (acc=None only) the bot cannot download it itself -> retry with the logged-in account"""
+    _key = (message.id, msgid)
+    dtype, utype = f"down{msgid}", f"up{msgid}"          # unique progress file per post
+    dfile = f'{message.id}{dtype}status.txt'
+    ufile = f'{message.id}{utype}status.txt'
     bot_only = acc is None            # public chat the bot can read: no login / account needed
     if bot_only:
         acc = _BotAsAccount(client)
@@ -1185,6 +1280,12 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
             _note("The source chat is not accessible with your logged-in account.")
             return False
     # Deleted messages and service messages (joined / pinned / title changed ...) have no content
+    if msg.empty:
+        await asyncio.sleep(2)           # could be a short hiccup: ask once more before calling it deleted
+        try:
+            msg = await acc.get_messages(chat_target, msgid)
+        except Exception:
+            pass
     if msg.empty or getattr(msg, "service", None):
         return
    
@@ -1245,12 +1346,14 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
         except Exception as e:
             return await _fail(e)
     await db.add_traffic(message.from_user.id)
-    smsg = await client.send_message(message.chat.id, '<b>⬇️ Starting Download...</b>', reply_to_message_id=message.id, parse_mode=enums.ParseMode.HTML)
+    smsg = await _retry_net(
+        lambda: client.send_message(message.chat.id, '<b>⬇️ Starting Download...</b>', reply_to_message_id=message.id, parse_mode=enums.ParseMode.HTML),
+        tries=4, smsg=None, message=message)
    
-    temp_dir = f"downloads/{message.id}"
+    temp_dir = f"downloads/{message.id}_{msgid}"
     if not os.path.exists(temp_dir): os.makedirs(temp_dir)
     try:
-        asyncio.create_task(downstatus(client, f'{message.id}downstatus.txt', smsg, message.chat.id))
+        _track(_key, asyncio.create_task(downstatus(client, dfile, smsg, message.chat.id)))
        
         file = None
         via_bot = False
@@ -1269,7 +1372,9 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
                 _bot_mark_bad(chat_target)
         if bot_src is not None:
             try:
-                file = await client.download_media(bot_src, file_name=f"{temp_dir}/", progress=progress, progress_args=[message, "down"])
+                file = await _retry_net(
+                    lambda: client.download_media(bot_src, file_name=f"{temp_dir}/", progress=progress, progress_args=[message, dtype]),
+                    cli=client, tries=4, smsg=smsg, message=message)
                 via_bot = bool(file)
             except Exception as be:
                 if batch_temp.IS_BATCH.get(uid_) or "Cancelled" in str(be):
@@ -1288,24 +1393,13 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
                 pass
             return "need_login"
         if not file:
-            for _attempt in range(8):
-                try:
-                    file = await acc.download_media(
-                        msg,
-                        file_name=f"{temp_dir}/",
-                        progress=progress,
-                        progress_args=[message, "down"]
-                    )
-                    break
-                except Exception as dl_err:
-                    if _is_flood(dl_err) and _attempt < 7 and _flood_seconds(dl_err) <= FLOOD_AUTO_WAIT_MAX:
-                        await _auto_wait(smsg, message, _flood_seconds(dl_err))
-                        continue
-                    raise
+            file = await _retry_net(
+                lambda: acc.download_media(msg, file_name=f"{temp_dir}/", progress=progress, progress_args=[message, dtype]),
+                cli=acc, tries=8, smsg=smsg, message=message)
         if not file:
             raise RuntimeError("Telegram returned no file for this message.")
        
-        if os.path.exists(f'{message.id}downstatus.txt'): os.remove(f'{message.id}downstatus.txt')
+        if os.path.exists(dfile): os.remove(dfile)
     except Exception as e:
         if batch_temp.IS_BATCH.get(message.from_user.id) or "Cancelled" in str(e):
             if os.path.exists(temp_dir): shutil.rmtree(temp_dir)
@@ -1342,7 +1436,7 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
     uploaded = False
     upload_error = None
     try:
-        asyncio.create_task(upstatus(client, f'{message.id}upstatus.txt', smsg, message.chat.id))
+        _track(_key, asyncio.create_task(upstatus(client, ufile, smsg, message.chat.id)))
        
         ph_path = None
         thumb_id = await db.get_thumbnail(message.from_user.id)
@@ -1370,30 +1464,24 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
             _cap, _is_html = fit_caption(final_caption, _lim)
             return _cap, (enums.ParseMode.HTML if _is_html else enums.ParseMode.DISABLED)
         async def do_send(snd, cid, **kw):
-            for _a in range(4):
-                try:
-                    return await _do_send_once(snd, cid, **kw)
-                except Exception as _e:
-                    if _is_flood(_e) and _a < 3 and _flood_seconds(_e) <= 900:
-                        await _auto_wait(smsg, message, _flood_seconds(_e))
-                        continue
-                    raise
+            # FloodWait is waited out, and "'NoneType' object has no attribute 'write'" (closed connection) is retried
+            return await _retry_net(lambda: _do_send_once(snd, cid, **kw), cli=snd, tries=6, smsg=smsg, message=message)
         async def _do_send_once(snd, cid, **kw):
             cap, pm = _cap_for(snd)
             if msg_type == "Document":
-                return await snd.send_document(cid, file, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, "up"], **kw)
+                return await snd.send_document(cid, file, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, utype], **kw)
             elif msg_type == "Video":
-                return await snd.send_video(cid, file, duration=msg.video.duration, width=msg.video.width, height=msg.video.height, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, "up"], **kw)
+                return await snd.send_video(cid, file, duration=msg.video.duration, width=msg.video.width, height=msg.video.height, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, utype], **kw)
             elif msg_type == "Audio":
-                return await snd.send_audio(cid, file, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, "up"], **kw)
+                return await snd.send_audio(cid, file, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, utype], **kw)
             elif msg_type == "Photo":
                 return await snd.send_photo(cid, file, caption=cap, parse_mode=pm, **kw)
             elif msg_type == "Voice":
-                return await snd.send_voice(cid, file, duration=msg.voice.duration or 0, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, "up"], **kw)
+                return await snd.send_voice(cid, file, duration=msg.voice.duration or 0, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, utype], **kw)
             elif msg_type == "VideoNote":
-                return await snd.send_video_note(cid, file, duration=msg.video_note.duration or 0, length=msg.video_note.length or 240, thumb=ph_path, progress=progress, progress_args=[message, "up"], **kw)
+                return await snd.send_video_note(cid, file, duration=msg.video_note.duration or 0, length=msg.video_note.length or 240, thumb=ph_path, progress=progress, progress_args=[message, utype], **kw)
             elif msg_type == "Animation":
-                return await snd.send_animation(cid, file, duration=msg.animation.duration or 0, width=msg.animation.width or 0, height=msg.animation.height or 0, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, "up"], **kw)
+                return await snd.send_animation(cid, file, duration=msg.animation.duration or 0, width=msg.animation.width or 0, height=msg.animation.height or 0, thumb=ph_path, caption=cap, parse_mode=pm, progress=progress, progress_args=[message, utype], **kw)
             elif msg_type == "Sticker":
                 return await snd.send_sticker(cid, file, **kw)
         if dest:
@@ -1411,9 +1499,12 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
              await smsg.edit(f"Upload Failed: {e}")
          except Exception:
              pass
-    if os.path.exists(f'{message.id}upstatus.txt'): os.remove(f'{message.id}upstatus.txt')
-    if os.path.exists(temp_dir): shutil.rmtree(temp_dir)
-    await client.delete_messages(message.chat.id, [smsg.id])
+    if os.path.exists(ufile): os.remove(ufile)
+    if os.path.exists(temp_dir): shutil.rmtree(temp_dir, ignore_errors=True)
+    try:
+        await client.delete_messages(message.chat.id, [smsg.id])
+    except Exception:
+        pass
     if uploaded:
         return True
     reason = explain_error(upload_error, actor)

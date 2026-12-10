@@ -49,7 +49,7 @@ channels_text = f"📢 Official Channels:\n• {CHANNEL_NAME}\n\nStay updated fo
 
 class script(object):
    
-    START_TXT = """<b>👋 Hello {},</b>
+    START_TXT = """<b>😘 Hello {},</b>
 <b>🤖 I am <a href=https://t.me/{}>{}</a></b>
 <i>Your Professional Restricted Content Saver Bot.</i>
 <blockquote><b>🚀 System Status: 🟢 Online</b>

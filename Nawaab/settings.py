@@ -64,7 +64,7 @@ async def gather_reports(client, user_id, candidates, send_test=True):
     user_rep = None
     if session:
         cands = [bot_rep["chat_id"]] if bot_rep.get("chat_id") is not None else candidates
-        user_rep = await check_user_target(session, cands)
+        user_rep = await check_user_target(session, cands, uid=user_id)
     return bot_rep, user_rep, bool(session)
 # ======================================================
 # /setchat - Set / Check / Clear the target chat (channel or group)
@@ -185,7 +185,7 @@ async def forwarding_mode_cb(client: Client, cq: CallbackQuery):
             if not session:
                 problems = ["You are not logged in. Send /login first, then choose As User."]
             else:
-                rep = await check_user_target(session, [dump])
+                rep = await check_user_target(session, [dump], uid=user_id)
                 problems = rep["problems"]
     if problems:
         text = (
@@ -214,10 +214,11 @@ async def forwarding_mode_cb(client: Client, cq: CallbackQuery):
         text += "\n\n<i>Please send your link again to start.</i>"
     await _edit_or_reply(cq, text, None)
     if pending:
-        from Nawaab.start import save   # imported late: start.py is loaded after this file
+        from Nawaab.start import save, wait_run_done   # imported late: start.py is loaded after this file
         for pmsg in pending:
             try:
                 await save(client, pmsg)
+                await wait_run_done(user_id)     # links run one after another (a task now runs in the background)
             except Exception as e:
                 await cq.message.reply_text(f"❌ <b>Could not process the link</b>\n<code>{esc(e)}</code>", parse_mode=enums.ParseMode.HTML)
 # ======================================================

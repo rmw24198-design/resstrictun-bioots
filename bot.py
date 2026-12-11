@@ -120,7 +120,8 @@ class Bot(Client):
 
     async def stop(self, *args):
         try:
-            await self.send_message(LOG_CHANNEL, "<b><i>❌ Bot is going Offline</i></b>")
+            await self.send_message(LOG_CHANNEL, "<b><i>❌ Bot is going Offline</i></b>\n\n"
+            f"<b>Bot:</b> @{me.username}\n")
         except:
             pass
         await asyncio.shield(super().stop())
